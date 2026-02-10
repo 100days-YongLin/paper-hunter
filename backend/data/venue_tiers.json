@@ -1,0 +1,43 @@
+{
+  "S": {
+    "CHI": "ACM CHI Conference on Human Factors in Computing Systems",
+    "UIST": "ACM Symposium on User Interface Software and Technology",
+    "CSCW": "ACM Conference on Computer-Supported Cooperative Work and Social Computing",
+    "SIGMOD": "ACM SIGMOD International Conference on Management of Data",
+    "VLDB": "International Conference on Very Large Data Bases",
+    "SIGIR": "ACM SIGIR Conference on Research and Development in Information Retrieval",
+    "SIGGRAPH": "ACM SIGGRAPH Conference on Computer Graphics",
+    "UBICOMP": "ACM International Joint Conference on Pervasive and Ubiquitous Computing",
+    "IMWUT": "Proceedings of the ACM on Interactive, Mobile, Wearable and Ubiquitous Technologies"
+  },
+  "A": {
+    "DIS": "ACM Conference on Designing Interactive Systems",
+    "TEI": "ACM International Conference on Tangible, Embedded, and Embodied Interaction",
+    "MobileHCI": "ACM International Conference on Human-Computer Interaction with Mobile Devices and Services",
+    "ISS": "ACM International Conference on Interactive Surfaces and Spaces",
+    "IUI": "ACM International Conference on Intelligent User Interfaces",
+    "ASSETS": "ACM SIGACCESS Conference on Computers and Accessibility",
+    "GROUP": "ACM International Conference on Supporting Group Work",
+    "ICSE": "International Conference on Software Engineering",
+    "WWW": "The Web Conference"
+  },
+  "B": {
+    "NordiCHI": "Nordic Conference on Human-Computer Interaction",
+    "OzCHI": "Australian Conference on Human-Computer Interaction",
+    "EICS": "ACM SIGCHI Symposium on Engineering Interactive Computing Systems",
+    "IDC": "ACM Interaction Design and Children Conference",
+    "C&C": "ACM Conference on Creativity and Cognition",
+    "INTERACT": "IFIP TC13 International Conference on Human-Computer Interaction",
+    "PERCOM": "IEEE International Conference on Pervasive Computing and Communications",
+    "ICMI": "ACM International Conference on Multimodal Interaction"
+  },
+  "C": {
+    "AVI": "International Conference on Advanced Visual Interfaces",
+    "CHIPLAY": "ACM SIGCHI Annual Symposium on Computer-Human Interaction in Play",
+    "SUI": "ACM Symposium on Spatial User Interaction",
+    "HAI": "International Conference on Human-Agent Interaction",
+    "MUM": "International Conference on Mobile and Ubiquitous Multimedia",
+    "TVX": "ACM International Conference on Interactive Experiences for TV and Online Video",
+    "VRST": "ACM Symposium on Virtual Reality Software and Technology"
+  }
+}

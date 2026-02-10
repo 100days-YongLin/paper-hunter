@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+venv/
+.pytest_cache/
+
+# Node
+frontend/node_modules/
+
+# Data (runtime generated)
+backend/data/*.json
+!backend/data/.gitkeep
+!backend/data/venue_tiers.json
+
+# Papers (downloaded PDFs)
+papers/
+
+# IDE
+.vscode/
+
+# OS
+.DS_Store
+
+# Env
+.env
