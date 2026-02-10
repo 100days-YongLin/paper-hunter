@@ -130,6 +130,7 @@ class PaperPipeline:
         dedup_store,
         metadata_store,
         venue_tier_store,
+        metadata_enricher=None,
         progress_callback: Optional[ProgressCallback] = None,
     ) -> None:
         self._dblp_fetcher = dblp_fetcher
@@ -144,6 +145,7 @@ class PaperPipeline:
         self._dedup_store = dedup_store
         self._metadata_store = metadata_store
         self._venue_tier_store = venue_tier_store
+        self._metadata_enricher = metadata_enricher
         self._progress_callback = progress_callback
 
     # ------------------------------------------------------------------
@@ -169,32 +171,78 @@ class PaperPipeline:
         # ----------------------------------------------------------
         # Step 1: Fetch paper metadata
         # ----------------------------------------------------------
+        progress.status = "fetching"
+        progress.message = f"正在从 {'DBLP' if task.venue_key else 'Crossref'} 获取论文..."
+        await self._broadcast(progress)
+
         papers = await self._step_fetch(task, result)
         result.discovered = len(papers)
         progress.discovered = len(papers)
-        progress.total = len(papers)
-        await self._broadcast(progress)
 
         if not papers:
+            if result.errors:
+                progress.status = "error"
+                progress.message = f"获取失败: {result.errors[-1]}"
+            else:
+                progress.status = "no_results"
+                progress.message = "未找到任何论文，请检查会议名称或年份是否正确"
+            await self._broadcast(progress)
             logger.info("Task %s: no papers fetched, pipeline complete.", task.id)
             return result
+
+        progress.message = f"已发现 {len(papers)} 篇论文"
+        await self._broadcast(progress)
+
+        # ----------------------------------------------------------
+        # Step 1b: Enrich metadata (abstract + citations) via Semantic Scholar
+        # ----------------------------------------------------------
+        if self._metadata_enricher is not None:
+            progress.status = "enriching"
+            progress.message = f"正在从 Semantic Scholar 补充摘要和引用数据（{len(papers)} 篇）..."
+            await self._broadcast(progress)
+            try:
+                papers = await self._metadata_enricher.enrich(papers)
+                abstract_count = sum(1 for p in papers if p.abstract)
+                progress.message = f"数据补充完成: {abstract_count}/{len(papers)} 篇有摘要"
+                await self._broadcast(progress)
+            except Exception as exc:
+                logger.warning("Metadata enrichment failed: %s", exc)
+                progress.message = f"数据补充失败，继续处理..."
+                await self._broadcast(progress)
 
         # ----------------------------------------------------------
         # Step 2: Filter by keywords + deduplicate
         # ----------------------------------------------------------
-        papers = self._step_filter(task, papers, result)
-        result.filtered = len(papers)
-        # Update total to reflect post-filter count
-        progress.total = len(papers)
+        progress.status = "filtering"
+        progress.message = "正在进行关键词过滤和去重..."
         await self._broadcast(progress)
 
-        if not papers:
-            logger.info("Task %s: no papers after filtering, pipeline complete.", task.id)
+        filtered, papers = self._step_filter(task, papers, result)
+
+        if not filtered:
+            progress.status = "no_results"
+            progress.message = f"关键词过滤后无匹配论文（共 {result.discovered} 篇）"
+            await self._broadcast(progress)
+            logger.info("Task %s: no papers after keyword filtering, pipeline complete.", task.id)
             return result
+
+        if not papers:
+            progress.status = "no_results"
+            progress.message = f"关键词匹配 {len(filtered)} 篇，但全部已在之前的任务中处理过（去重）"
+            await self._broadcast(progress)
+            logger.info("Task %s: all %d filtered papers are duplicates, pipeline complete.", task.id, len(filtered))
+            return result
+
+        progress.message = f"过滤后剩余 {len(papers)} 篇新论文（关键词匹配 {len(filtered)} 篇，共发现 {result.discovered} 篇）"
+        await self._broadcast(progress)
 
         # ----------------------------------------------------------
         # Step 3: Rank — relevance evaluation + Q-Score + classify
         # ----------------------------------------------------------
+        progress.status = "ranking"
+        progress.message = f"正在评估 {len(papers)} 篇论文的相关性..."
+        await self._broadcast(progress)
+
         scored_papers = await self._step_rank(task, papers, result)
         result.scored_papers = scored_papers
 
@@ -207,7 +255,9 @@ class PaperPipeline:
             elif sp.status == PaperStatus.FOLDED:
                 result.folded += 1
 
-        progress.total = len(scored_papers)
+        # total = number of papers to download (auto_download)
+        progress.total = result.auto_download
+        progress.message = f"评分完成: {result.auto_download} 篇自动下载, {result.pending_review} 篇待审核, {result.folded} 篇折叠"
         await self._broadcast(progress)
 
         # ----------------------------------------------------------
@@ -221,6 +271,11 @@ class PaperPipeline:
         # ----------------------------------------------------------
         auto_papers = [sp for sp in scored_papers if sp.status == PaperStatus.AUTO_DOWNLOAD]
 
+        if auto_papers:
+            progress.status = "downloading"
+            progress.message = f"正在下载 {len(auto_papers)} 篇论文..."
+            await self._broadcast(progress)
+
         for sp in auto_papers:
             progress.downloading += 1
             await self._broadcast(progress)
@@ -233,7 +288,13 @@ class PaperPipeline:
             else:
                 progress.failed += 1
 
+            progress.message = f"下载进度: {progress.completed} 完成, {progress.failed} 失败"
             await self._broadcast(progress)
+
+        # Final status
+        progress.status = "done"
+        progress.message = f"任务完成！发现 {result.discovered} 篇, 下载 {result.delivered} 篇"
+        await self._broadcast(progress)
 
         # Save metadata for non-AUTO_DOWNLOAD papers too (without PDF)
         for sp in scored_papers:
@@ -295,12 +356,13 @@ class PaperPipeline:
         """Step 2: Keyword filter + deduplication."""
         # Keyword filtering
         filtered = self._paper_filter.filter_by_keywords(papers, task.keywords)
+        result.filtered = len(filtered)
 
         # Deduplication
         deduped = self._paper_filter.deduplicate(filtered, self._dedup_store)
         result.after_dedup = len(deduped)
 
-        return deduped
+        return filtered, deduped
 
     async def _step_rank(
         self,

@@ -11,6 +11,7 @@ Requirements: 13.2, 14.1, 14.2, 14.3, 14.4, 15.2, 15.3, 15.5
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import datetime, timezone
@@ -31,9 +32,10 @@ from pydantic import BaseModel
 
 from backend.config import Settings, load_settings
 from backend.brain import BrainService
+from backend.cf_session import CfSessionManager
 from backend.delivery import PaperDelivery
 from backend.downloader import PdfDownloader
-from backend.fetcher import CrossrefFetcher, DblpFetcher, PaperFilter
+from backend.fetcher import CrossrefFetcher, DblpFetcher, MetadataEnricher, PaperFilter
 from backend.models import (
     FetchTask,
     PaperStatus,
@@ -95,6 +97,19 @@ class CreateSubscriptionRequest(BaseModel):
     interval_hours: Optional[int] = None
 
 
+class BatchRetryRequest(BaseModel):
+    """Request body for POST /api/papers/batch-retry."""
+
+    dois: List[str]
+
+
+class UpdateSettingsRequest(BaseModel):
+    """Request body for PUT /api/settings."""
+
+    deepseek_api_key: Optional[str] = None
+    deepseek_api_url: Optional[str] = None
+
+
 # ---------------------------------------------------------------------------
 # Application factory
 # ---------------------------------------------------------------------------
@@ -115,6 +130,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """
     if settings is None:
         settings = load_settings()
+
+    # Override with persisted settings from disk (e.g. API key set via UI)
+    _persisted_path = Path(__file__).resolve().parent / "data" / "settings.json"
+    if _persisted_path.exists():
+        try:
+            _persisted = json.loads(_persisted_path.read_text(encoding="utf-8"))
+            if _persisted.get("deepseek_api_key") and not settings.deepseek_api_key:
+                settings.deepseek_api_key = _persisted["deepseek_api_key"]
+            if _persisted.get("deepseek_api_url"):
+                settings.deepseek_api_url = _persisted["deepseek_api_url"]
+        except Exception:
+            pass
 
     app = FastAPI(title="AutoPaper Hunter", version="1.0.0")
 
@@ -141,11 +168,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Initialize services
     app.state.ws_manager = WebSocketManager()
     app.state.delivery = PaperDelivery(papers_dir=settings.papers_dir)
-    app.state.downloader = PdfDownloader(failed_store=app.state.failed_store)
+    app.state.cf_session = CfSessionManager()
+    app.state.downloader = PdfDownloader(
+        failed_store=app.state.failed_store,
+        cf_session=app.state.cf_session,
+    )
     app.state.oa_resolver = OAResolver()
     app.state.dblp_fetcher = DblpFetcher()
     app.state.crossref_fetcher = CrossrefFetcher()
     app.state.paper_filter = PaperFilter()
+    app.state.metadata_enricher = MetadataEnricher()
     app.state.qscore_calculator = QScoreCalculator()
     app.state.paper_classifier = PaperClassifier()
 
@@ -163,6 +195,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     _register_paper_routes(app)
     _register_subscription_routes(app)
     _register_websocket_routes(app)
+    _register_cf_routes(app)
+    _register_settings_routes(app)
 
     return app
 
@@ -369,6 +403,24 @@ def _register_paper_routes(app: FastAPI) -> None:
 
         return papers
 
+    @app.post("/api/papers/batch-retry")
+    async def batch_retry_downloads(
+        body: BatchRetryRequest,
+        background_tasks: BackgroundTasks,
+    ) -> Dict[str, Any]:
+        """Batch retry failed downloads with combined progress."""
+        if not body.dois:
+            raise HTTPException(status_code=400, detail="No DOIs provided.")
+
+        failed_store: FailedDownloadStore = app.state.failed_store
+        for doi in body.dois:
+            failed_store.remove(doi)
+
+        # Use single background task for all DOIs (combined progress)
+        background_tasks.add_task(_retry_batch_papers, app, body.dois)
+
+        return {"queued": len(body.dois), "dois": body.dois}
+
     @app.get("/api/papers/{doi:path}/pdf")
     async def get_paper_pdf(doi: str) -> FileResponse:
         """Return the PDF file for a paper (Requirement 14.4).
@@ -422,6 +474,70 @@ def _register_paper_routes(app: FastAPI) -> None:
         background_tasks.add_task(_retry_single_paper, app, doi)
 
         return {"doi": doi, "status": "retry_queued"}
+
+    @app.post("/api/papers/{doi:path}/analyze")
+    async def analyze_paper(doi: str) -> Dict[str, Any]:
+        """Convert PDF to markdown and analyze relevance with LLM."""
+        metadata_store: MetadataStore = app.state.metadata_store
+        record = metadata_store.get_by_doi(doi)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Paper '{doi}' not found.")
+
+        pdf_path = record.get("pdf_path", "")
+        if not pdf_path or not Path(pdf_path).exists():
+            raise HTTPException(status_code=404, detail="PDF 文件不存在，请先下载论文。")
+
+        # Extract markdown from PDF
+        try:
+            import pymupdf4llm
+            md_text = pymupdf4llm.to_markdown(pdf_path)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"PDF 转换失败: {exc}")
+
+        # Truncate to ~8000 chars for LLM context
+        md_truncated = md_text[:8000] if len(md_text) > 8000 else md_text
+
+        # Get research topic from the most recent task
+        task_store: TaskStore = app.state.task_store
+        tasks = task_store.load()
+        research_topic = ""
+        for t in reversed(tasks):
+            if t.get("research_topic"):
+                research_topic = t["research_topic"]
+                break
+
+        # LLM analysis
+        analysis = ""
+        brain: Optional[BrainService] = app.state.brain
+        if brain and research_topic:
+            title = record.get("title", "")
+            prompt = (
+                f"我的研究方向是：「{research_topic}」\n\n"
+                f"以下是论文「{title}」的内容（markdown格式）：\n\n"
+                f"{md_truncated}\n\n"
+                "请用中文分析：\n"
+                "1. 这篇论文的核心贡献是什么？（2-3句话）\n"
+                "2. 与我的研究方向有什么关系？可以怎么借鉴？（3-5句话）\n"
+                "3. 论文的方法论有什么值得注意的地方？（1-2句话）\n"
+                "请直接回答，不要重复问题。"
+            )
+            try:
+                analysis = await brain._call_chat_completions(prompt)
+            except Exception as exc:
+                logger.warning("LLM analysis failed for %s: %s", doi, exc)
+                analysis = f"LLM 分析失败: {exc}"
+        elif not brain:
+            analysis = "未配置 LLM（需要设置 DEEPSEEK_API_KEY 环境变量）"
+        elif not research_topic:
+            analysis = "未设置研究方向，请在提交任务时填写「研究方向」字段"
+
+        return {
+            "doi": doi,
+            "title": record.get("title", ""),
+            "markdown_length": len(md_text),
+            "research_topic": research_topic,
+            "analysis": analysis,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +629,122 @@ def _register_websocket_routes(app: FastAPI) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Settings routes
+# ---------------------------------------------------------------------------
+
+_SETTINGS_FILE = Path(__file__).resolve().parent / "data" / "settings.json"
+
+
+def _load_persisted_settings() -> Dict[str, Any]:
+    """Load persisted settings from disk."""
+    if _SETTINGS_FILE.exists():
+        try:
+            return json.loads(_SETTINGS_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
+def _save_persisted_settings(data: Dict[str, Any]) -> None:
+    """Save settings to disk."""
+    _SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _SETTINGS_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _register_settings_routes(app: FastAPI) -> None:
+    """Register settings management endpoints."""
+
+    @app.get("/api/settings")
+    async def get_settings() -> Dict[str, Any]:
+        """Get current settings (API key is masked)."""
+        s: Settings = app.state.settings
+        key = s.deepseek_api_key
+        masked = ""
+        if key:
+            masked = key[:4] + "****" + key[-4:] if len(key) > 8 else "****"
+        return {
+            "deepseek_api_key_masked": masked,
+            "deepseek_api_key_set": bool(key),
+            "deepseek_api_url": s.deepseek_api_url,
+            "has_brain": app.state.brain is not None,
+        }
+
+    @app.put("/api/settings")
+    async def update_settings(req: UpdateSettingsRequest) -> Dict[str, Any]:
+        """Update settings at runtime and persist to disk."""
+        s: Settings = app.state.settings
+        persisted = _load_persisted_settings()
+
+        if req.deepseek_api_key is not None:
+            s.deepseek_api_key = req.deepseek_api_key
+            persisted["deepseek_api_key"] = req.deepseek_api_key
+
+        if req.deepseek_api_url is not None:
+            s.deepseek_api_url = req.deepseek_api_url
+            persisted["deepseek_api_url"] = req.deepseek_api_url
+
+        _save_persisted_settings(persisted)
+
+        # Re-initialize BrainService
+        if s.deepseek_api_key:
+            app.state.brain = BrainService(
+                api_key=s.deepseek_api_key,
+                base_url=s.deepseek_api_url,
+            )
+            logger.info("BrainService re-initialized with new API key")
+        else:
+            app.state.brain = None
+            logger.info("BrainService disabled (no API key)")
+
+        return {"ok": True, "has_brain": app.state.brain is not None}
+
+
+# ---------------------------------------------------------------------------
+# Cloudflare verification routes
+# ---------------------------------------------------------------------------
+
+
+def _register_cf_routes(app: FastAPI) -> None:
+    """Register Cloudflare verification endpoints."""
+
+    @app.get("/api/cf/status")
+    async def cf_status() -> Dict[str, Any]:
+        """Get current Cloudflare session status."""
+        cf: CfSessionManager = app.state.cf_session
+        cached = cf.get_cached_credentials("dl.acm.org")
+        return {
+            "status": cf.status,
+            "message": cf.message,
+            "has_valid_session": cached is not None and cached.is_valid,
+            "expires_at": cached.expires_at if cached else None,
+        }
+
+    @app.post("/api/cf/verify")
+    async def cf_verify(background_tasks: BackgroundTasks) -> Dict[str, Any]:
+        """Trigger Cloudflare verification (opens browser for user)."""
+        cf: CfSessionManager = app.state.cf_session
+        cached = cf.get_cached_credentials("dl.acm.org")
+        if cached and cached.is_valid:
+            return {
+                "status": "ready",
+                "message": "已有有效的验证会话",
+            }
+
+        # Run verification in background so the API responds immediately
+        background_tasks.add_task(_run_cf_verification, app)
+        return {
+            "status": "waiting",
+            "message": "正在启动浏览器，请在弹出窗口中完成验证...",
+        }
+
+
+async def _run_cf_verification(app: FastAPI) -> None:
+    """Background task to run CF verification."""
+    cf: CfSessionManager = app.state.cf_session
+    await cf.get_credentials("https://dl.acm.org/doi/pdf/10.1145/3613904.3642459")
+
+
+# ---------------------------------------------------------------------------
 # Background task helpers
 # ---------------------------------------------------------------------------
 
@@ -541,13 +773,19 @@ async def _run_pipeline(app: FastAPI, task: FetchTask) -> None:
         dedup_store=app.state.dedup_store,
         metadata_store=app.state.metadata_store,
         venue_tier_store=app.state.venue_tier_store,
+        metadata_enricher=app.state.metadata_enricher,
         progress_callback=progress_callback,
     )
 
     try:
         result = await pipeline.run(task)
-        task_store.update_status(task.id, "completed")
-        logger.info("Pipeline completed for task %s: %s", task.id, result)
+        # 如果没有发现任何论文，标记为 no_results 而不是 completed
+        if result.discovered == 0:
+            task_store.update_status(task.id, "no_results")
+            logger.warning("Pipeline completed for task %s but no papers found", task.id)
+        else:
+            task_store.update_status(task.id, "completed")
+            logger.info("Pipeline completed for task %s: %s", task.id, result)
     except Exception as exc:
         task_store.update_status(task.id, "failed")
         logger.error("Pipeline failed for task %s: %s", task.id, exc)
@@ -612,18 +850,26 @@ async def _download_approved_papers(app: FastAPI, dois: List[str]) -> None:
 
 
 async def _retry_single_paper(app: FastAPI, doi: str) -> None:
-    """Retry downloading a single paper in the background."""
+    """Retry downloading a single paper in the background with progress."""
     oa_resolver: OAResolver = app.state.oa_resolver
     downloader: PdfDownloader = app.state.downloader
     metadata_store: MetadataStore = app.state.metadata_store
+    ws_manager: WebSocketManager = app.state.ws_manager
 
     import tempfile
 
+    progress = TaskProgress(
+        task_id=f"retry-{doi[:16]}",
+        status="downloading",
+        message=f"正在重试下载: {doi}",
+        total=1,
+        downloading=1,
+    )
+    await ws_manager.broadcast_progress(progress.task_id, progress)
+
     try:
-        # Re-resolve OA link
         resolve_result = await oa_resolver.resolve(doi)
         if resolve_result.status == "paywall_locked":
-            # Update metadata status
             records = metadata_store.load()
             for rec in records:
                 rec_doi = rec.get("doi") or rec.get("metadata", {}).get("doi")
@@ -631,9 +877,13 @@ async def _retry_single_paper(app: FastAPI, doi: str) -> None:
                     rec["status"] = PaperStatus.PAYWALL_LOCKED.value
                     break
             metadata_store.save(records)
+            progress.downloading = 0
+            progress.failed = 1
+            progress.status = "done"
+            progress.message = f"付费墙锁定: {doi}"
+            await ws_manager.broadcast_progress(progress.task_id, progress)
             return
 
-        # Download PDF
         temp_dir = Path(tempfile.gettempdir()) / "autopaper"
         temp_dir.mkdir(parents=True, exist_ok=True)
         temp_path = str(temp_dir / f"{doi.replace('/', '_')}.pdf")
@@ -653,9 +903,98 @@ async def _retry_single_paper(app: FastAPI, doi: str) -> None:
                     rec["pdf_path"] = download_result.pdf_path
                     break
             metadata_store.save(records)
+            progress.downloading = 0
+            progress.completed = 1
+            progress.status = "done"
+            progress.message = f"下载成功: {doi}"
+        else:
+            progress.downloading = 0
+            progress.failed = 1
+            progress.status = "done"
+            progress.message = f"下载失败: {download_result.error or doi}"
+
+        await ws_manager.broadcast_progress(progress.task_id, progress)
 
     except Exception as exc:
         logger.error("Retry failed for DOI %s: %s", doi, exc)
+        progress.downloading = 0
+        progress.failed = 1
+        progress.status = "error"
+        progress.message = f"重试出错: {exc}"
+        await ws_manager.broadcast_progress(progress.task_id, progress)
+
+
+async def _retry_batch_papers(app: FastAPI, dois: List[str]) -> None:
+    """Retry downloading multiple papers with combined progress."""
+    oa_resolver: OAResolver = app.state.oa_resolver
+    downloader: PdfDownloader = app.state.downloader
+    metadata_store: MetadataStore = app.state.metadata_store
+    ws_manager: WebSocketManager = app.state.ws_manager
+
+    import tempfile
+
+    progress = TaskProgress(
+        task_id="batch-retry",
+        status="downloading",
+        message=f"批量重试: 0/{len(dois)}",
+        total=len(dois),
+        discovered=len(dois),
+    )
+    await ws_manager.broadcast_progress(progress.task_id, progress)
+
+    for i, doi in enumerate(dois):
+        progress.downloading = 1
+        progress.message = f"正在下载 ({i+1}/{len(dois)}): {doi[:30]}"
+        await ws_manager.broadcast_progress(progress.task_id, progress)
+
+        try:
+            resolve_result = await oa_resolver.resolve(doi)
+            if resolve_result.status == "paywall_locked":
+                _update_paper_status(metadata_store, doi, PaperStatus.PAYWALL_LOCKED.value)
+                progress.downloading = 0
+                progress.failed += 1
+                continue
+
+            temp_dir = Path(tempfile.gettempdir()) / "autopaper"
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            temp_path = str(temp_dir / f"{doi.replace('/', '_')}.pdf")
+
+            download_result = await downloader.download(
+                url=resolve_result.url,
+                dest_path=temp_path,
+                doi=doi,
+            )
+
+            progress.downloading = 0
+            if download_result.success:
+                _update_paper_status(metadata_store, doi, PaperStatus.DOWNLOADED.value, download_result.pdf_path)
+                progress.completed += 1
+            else:
+                progress.failed += 1
+
+        except Exception as exc:
+            logger.error("Batch retry failed for DOI %s: %s", doi, exc)
+            progress.downloading = 0
+            progress.failed += 1
+
+        await ws_manager.broadcast_progress(progress.task_id, progress)
+
+    progress.status = "done"
+    progress.message = f"批量重试完成: {progress.completed} 成功, {progress.failed} 失败"
+    await ws_manager.broadcast_progress(progress.task_id, progress)
+
+
+def _update_paper_status(metadata_store: MetadataStore, doi: str, status: str, pdf_path: Optional[str] = None) -> None:
+    """Helper to update a paper's status in metadata store."""
+    records = metadata_store.load()
+    for rec in records:
+        rec_doi = rec.get("doi") or rec.get("metadata", {}).get("doi")
+        if rec_doi == doi:
+            rec["status"] = status
+            if pdf_path:
+                rec["pdf_path"] = pdf_path
+            break
+    metadata_store.save(records)
 
 
 # ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 """OA link resolver module for AutoPaper Hunter.
 
 Resolves Open Access PDF download links for papers using their DOI.
-Implements a fallback chain: Unpaywall → Semantic Scholar → PAYWALL_LOCKED.
+Implements a fallback chain: Unpaywall → Semantic Scholar → Sci-Hub → PAYWALL_LOCKED.
 
 Requirements:
   5.1 (Unpaywall first), 5.2 (extract best_oa_location.url),
@@ -12,6 +12,7 @@ Requirements:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional
 
 import httpx
@@ -139,38 +140,137 @@ class SemanticScholarResolver:
         return _extract_semantic_scholar_url(data)
 
 
+class SciHubResolver:
+    """Resolve PDF links via Sci-Hub mirrors.
+
+    Tries multiple Sci-Hub mirrors in order. Fetches the Sci-Hub page for a DOI
+    and extracts the embedded PDF URL from the HTML response.
+    """
+
+    _MIRRORS = [
+        "https://sci-hub.ru",
+        "https://sci-hub.st",
+        "https://sci-hub.se",
+    ]
+
+    def __init__(self, timeout: float = 30.0) -> None:
+        self.timeout = timeout
+
+    async def resolve(self, doi: str) -> str | None:
+        """Try Sci-Hub mirrors to find a PDF URL for the given DOI.
+
+        Returns the direct PDF URL if found, or None.
+        """
+        for mirror in self._MIRRORS:
+            url = f"{mirror}/{doi}"
+            try:
+                pdf_url = await self._try_mirror(url, mirror)
+                if pdf_url:
+                    return pdf_url
+            except Exception as exc:
+                logger.debug("Sci-Hub mirror %s failed for %s: %s", mirror, doi, exc)
+                continue
+        return None
+
+    async def _try_mirror(self, url: str, mirror: str) -> str | None:
+        """Fetch a single Sci-Hub mirror page and extract the PDF URL."""
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/124.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        }
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+            response = await client.get(url, headers=headers)
+
+        if response.status_code != 200:
+            return None
+
+        html = response.text
+        return self._extract_pdf_url(html, mirror)
+
+    @staticmethod
+    def _extract_pdf_url(html: str, mirror: str) -> str | None:
+        """Extract the PDF URL from Sci-Hub HTML.
+
+        Sci-Hub embeds the PDF in an <iframe> or <embed> tag with id="pdf",
+        or sometimes in a <button onclick="location.href='...'">.
+        The src may be protocol-relative (//...) or absolute.
+        """
+        # Pattern 1: <iframe/embed id="pdf" src="...">
+        match = re.search(
+            r'<(?:iframe|embed)[^>]+?src=["\']([^"\']+)["\']',
+            html,
+            re.IGNORECASE,
+        )
+        if match:
+            src = match.group(1)
+            return _normalize_scihub_url(src, mirror)
+
+        # Pattern 2: <button onclick="location.href='...pdf'">
+        match = re.search(
+            r"location\.href\s*=\s*['\"]([^'\"]+\.pdf[^'\"]*)['\"]",
+            html,
+            re.IGNORECASE,
+        )
+        if match:
+            src = match.group(1)
+            return _normalize_scihub_url(src, mirror)
+
+        # Pattern 3: direct link in <a> with .pdf
+        match = re.search(
+            r'<a[^>]+href=["\']([^"\']+\.pdf[^"\']*)["\']',
+            html,
+            re.IGNORECASE,
+        )
+        if match:
+            src = match.group(1)
+            return _normalize_scihub_url(src, mirror)
+
+        return None
+
+
 class OAResolver:
     """Orchestrate OA link resolution with fallback chain (Requirement 5.1–5.5).
 
     Resolution priority:
-      1. Unpaywall API
-      2. Semantic Scholar API
-      3. Mark as PAYWALL_LOCKED
+      1. Direct ACM URL (for 10.1145/* DOIs — ACM is fully OA since Jan 2026)
+      2. Unpaywall API
+      3. Semantic Scholar API
+      4. Sci-Hub mirrors
+      5. Mark as PAYWALL_LOCKED
     """
 
     def __init__(
         self,
         unpaywall: UnpaywallResolver | None = None,
         semantic_scholar: SemanticScholarResolver | None = None,
+        scihub: SciHubResolver | None = None,
         email: str | None = None,
     ) -> None:
         self.unpaywall = unpaywall or UnpaywallResolver()
         self.semantic_scholar = semantic_scholar or SemanticScholarResolver()
+        self.scihub = scihub or SciHubResolver()
         self.email = email or settings.unpaywall_email
 
     async def resolve(self, doi: str) -> ResolveResult:
         """Resolve an OA download link for the given DOI.
 
-        Tries Unpaywall first, then Semantic Scholar. If neither provides
-        a link, returns a PAYWALL_LOCKED result.
-
-        Args:
-            doi: The paper's DOI.
-
-        Returns:
-            A ``ResolveResult`` with the resolved URL and source, or
-            status ``"paywall_locked"`` if no OA link was found.
+        Tries ACM direct → Unpaywall → Semantic Scholar → Sci-Hub.
         """
+        # Step 0: ACM DOIs — direct PDF URL (ACM fully OA since Jan 2026)
+        if doi.startswith("10.1145/"):
+            acm_url = f"https://dl.acm.org/doi/pdf/{doi}"
+            logger.info("ACM DOI %s → direct URL: %s", doi, acm_url)
+            return ResolveResult(
+                doi=doi,
+                url=acm_url,
+                source="acm_direct",
+                status="resolved",
+            )
+
         # Step 1: Try Unpaywall (Requirement 5.1, 5.2)
         unpaywall_url = await self.unpaywall.resolve(doi, self.email)
         if unpaywall_url:
@@ -195,7 +295,18 @@ class OAResolver:
                 status="resolved",
             )
 
-        # Step 3: PAYWALL_LOCKED (Requirement 5.5)
+        # Step 3: Fallback to Sci-Hub
+        scihub_url = await self.scihub.resolve(doi)
+        if scihub_url:
+            logger.info("Resolved DOI %s via Sci-Hub: %s", doi, scihub_url)
+            return ResolveResult(
+                doi=doi,
+                url=scihub_url,
+                source="scihub",
+                status="resolved",
+            )
+
+        # Step 4: PAYWALL_LOCKED (Requirement 5.5)
         logger.info("DOI %s: no OA link found, marking as PAYWALL_LOCKED", doi)
         return ResolveResult(
             doi=doi,
@@ -248,3 +359,15 @@ def _extract_semantic_scholar_url(data: dict) -> str | None:
         if url and isinstance(url, str) and url.strip():
             return url.strip()
     return None
+
+
+def _normalize_scihub_url(src: str, mirror: str) -> str:
+    """Normalize a Sci-Hub PDF URL (may be protocol-relative or relative)."""
+    src = src.strip()
+    if src.startswith("//"):
+        return "https:" + src
+    if src.startswith("/"):
+        return mirror.rstrip("/") + src
+    if src.startswith("http"):
+        return src
+    return mirror.rstrip("/") + "/" + src

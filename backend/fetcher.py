@@ -19,7 +19,9 @@ Requirements:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import xml.etree.ElementTree as ET
 from typing import Any
 
 import httpx
@@ -74,17 +76,17 @@ class DblpFetcher:
     async def fetch_conference(self, venue_key: str) -> list[PaperMetadata]:
         """Fetch all papers for a conference from DBLP.
 
+        Uses the XML TOC endpoint (more stable) as primary method,
+        falls back to the search API if the XML endpoint fails.
+
         Parameters
         ----------
         venue_key:
             DBLP venue key.  Accepted formats:
 
             * Full proceeding path — ``"conf/chi/chi2024"``
-              → query ``toc:db/conf/chi/chi2024.bht:``
             * Category + short name — ``"conf/chi"``
-              → query ``stream:streams/conf/chi:``
             * Short name only — ``"chi"``
-              → query ``stream:streams/conf/chi:``
 
         Returns
         -------
@@ -96,8 +98,158 @@ class DblpFetcher:
         DblpFetchError
             On HTTP errors, timeouts, or unexpected response structure.
         """
+        stripped = venue_key.strip("/")
+
+        # For full proceeding paths (2+ slashes), try XML TOC first
+        if stripped.count("/") >= 2:
+            try:
+                papers = await self._fetch_xml_toc(stripped)
+                if papers:
+                    logger.info(
+                        "DBLP XML fetch complete for '%s': %d papers retrieved",
+                        venue_key, len(papers),
+                    )
+                    return papers
+            except Exception as exc:
+                logger.warning(
+                    "DBLP XML fetch failed for '%s': %s, falling back to search API",
+                    venue_key, exc,
+                )
+
+        # Fallback: search API
+        return await self._fetch_via_search_api(venue_key)
+
+    # ------------------------------------------------------------------
+    # XML TOC fetcher (primary, more stable)
+    # ------------------------------------------------------------------
+
+    async def _fetch_xml_toc(self, venue_path: str) -> list[PaperMetadata]:
+        """Fetch papers from the DBLP XML TOC endpoint.
+
+        Parameters
+        ----------
+        venue_path:
+            Full proceeding path, e.g. ``"conf/chi/chi2024"``.
+
+        Returns
+        -------
+        list[PaperMetadata]
+            Parsed paper metadata from the XML.
+        """
+        url = f"https://dblp.org/db/{venue_path}.xml"
+
+        max_retries = 3
+        for attempt in range(max_retries):
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+                    response = await client.get(url)
+
+                    if response.status_code == 404:
+                        logger.warning("DBLP XML TOC not found: %s", url)
+                        return []
+
+                    if response.status_code >= 500:
+                        if attempt < max_retries - 1:
+                            delay = (attempt + 1) * 2
+                            logger.warning(
+                                "DBLP XML returned %d for '%s' (attempt %d/%d), retrying in %ds...",
+                                response.status_code, venue_path, attempt + 1, max_retries, delay,
+                            )
+                            await asyncio.sleep(delay)
+                            continue
+                        response.raise_for_status()
+
+                    response.raise_for_status()
+                    return self._parse_xml_toc(response.text, venue_path)
+
+            except httpx.TimeoutException as exc:
+                if attempt < max_retries - 1:
+                    await asyncio.sleep((attempt + 1) * 2)
+                    continue
+                raise DblpFetchError(f"DBLP XML timeout for '{venue_path}': {exc}") from exc
+            except httpx.HTTPError as exc:
+                if attempt < max_retries - 1:
+                    await asyncio.sleep((attempt + 1) * 2)
+                    continue
+                raise DblpFetchError(f"DBLP XML request failed for '{venue_path}': {exc}") from exc
+
+        return []
+
+    def _parse_xml_toc(self, xml_text: str, venue_path: str) -> list[PaperMetadata]:
+        """Parse DBLP XML TOC into PaperMetadata list."""
+        papers: list[PaperMetadata] = []
+
+        try:
+            root = ET.fromstring(xml_text)
+        except ET.ParseError as exc:
+            logger.error("Failed to parse DBLP XML for '%s': %s", venue_path, exc)
+            return []
+
+        # Find all <inproceedings> elements (nested inside <r> elements)
+        for elem in root.iter("inproceedings"):
+            paper = self._parse_xml_entry(elem)
+            if paper is not None:
+                papers.append(paper)
+
+        # Also check for <article> elements (for journals)
+        for elem in root.iter("article"):
+            paper = self._parse_xml_entry(elem)
+            if paper is not None:
+                papers.append(paper)
+
+        return papers
+
+    @staticmethod
+    def _parse_xml_entry(elem: ET.Element) -> PaperMetadata | None:
+        """Parse a single XML <inproceedings> or <article> element."""
+        # Extract DOI from <ee> elements (look for doi.org links)
+        doi = None
+        for ee in elem.findall("ee"):
+            text = ee.text or ""
+            if "doi.org/" in text:
+                # Extract DOI from URL like https://doi.org/10.1145/3613904.3641954
+                doi = text.split("doi.org/", 1)[1]
+                break
+
+        if not doi:
+            return None
+
+        title_elem = elem.find("title")
+        title = (title_elem.text or "").rstrip(".")  if title_elem is not None else ""
+
+        authors: list[str] = []
+        for author_elem in elem.findall("author"):
+            name = author_elem.text
+            if name:
+                authors.append(name)
+
+        year_elem = elem.find("year")
+        try:
+            year = int(year_elem.text) if year_elem is not None and year_elem.text else 0
+        except ValueError:
+            year = 0
+
+        booktitle_elem = elem.find("booktitle")
+        venue = (booktitle_elem.text or "") if booktitle_elem is not None else ""
+
+        return PaperMetadata(
+            doi=doi,
+            title=title,
+            authors=authors,
+            year=year,
+            venue=venue,
+            source="dblp",
+        )
+
+    # ------------------------------------------------------------------
+    # Search API fetcher (fallback)
+    # ------------------------------------------------------------------
+
+    async def _fetch_via_search_api(self, venue_key: str) -> list[PaperMetadata]:
+        """Fetch papers using the DBLP search API (fallback method)."""
         papers: list[PaperMetadata] = []
         offset = 0
+        total = 0
 
         while True:
             raw_hits, total = await self._fetch_page(venue_key, offset)
@@ -111,7 +263,7 @@ class DblpFetcher:
                 break
 
         logger.info(
-            "DBLP fetch complete for '%s': %d papers retrieved (total hits: %d)",
+            "DBLP search API fetch complete for '%s': %d papers retrieved (total hits: %d)",
             venue_key,
             len(papers),
             total if papers or offset > 0 else 0,
@@ -153,6 +305,8 @@ class DblpFetcher:
     ) -> tuple[list[dict[str, Any]], int]:
         """Fetch a single page of results from the DBLP API.
 
+        Includes retry logic for transient DBLP 500 errors.
+
         Returns
         -------
         tuple[list[dict], int]
@@ -166,34 +320,83 @@ class DblpFetcher:
             "f": offset,
         }
 
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                response = await client.get(self.base_url, params=params)
-                response.raise_for_status()
-        except httpx.TimeoutException as exc:
-            msg = f"DBLP API timeout for venue '{venue_key}': {exc}"
-            logger.error(msg)
-            raise DblpFetchError(msg) from exc
-        except httpx.HTTPStatusError as exc:
-            msg = (
-                f"DBLP API HTTP error for venue '{venue_key}': "
-                f"{exc.response.status_code} {exc.response.reason_phrase}"
-            )
-            logger.error(msg)
-            raise DblpFetchError(msg) from exc
-        except httpx.HTTPError as exc:
-            msg = f"DBLP API request failed for venue '{venue_key}': {exc}"
-            logger.error(msg)
-            raise DblpFetchError(msg) from exc
+        import asyncio
 
-        try:
-            data = response.json()
-        except Exception as exc:
-            msg = f"DBLP API returned invalid JSON for venue '{venue_key}'"
-            logger.error(msg)
-            raise DblpFetchError(msg) from exc
+        max_retries = 3
+        last_exc: Exception | None = None
 
-        return self._extract_hits(data, venue_key)
+        for attempt in range(max_retries):
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout) as client:
+                    response = await client.get(self.base_url, params=params)
+
+                    # DBLP sometimes returns HTTP 500 but with valid JSON
+                    # Check the internal status code in the response body
+                    if response.status_code == 500:
+                        try:
+                            data = response.json()
+                            api_code = str(data.get("result", {}).get("status", {}).get("@code", ""))
+                            if api_code == "200":
+                                # API says OK despite HTTP 500 — use the data
+                                return self._extract_hits(data, venue_key)
+                        except Exception:
+                            pass
+
+                        # Genuine 500 (api_code=-1 or unparseable) — retry after delay
+                        if attempt < max_retries - 1:
+                            delay = (attempt + 1) * 2
+                            logger.warning(
+                                "DBLP API returned 500 for '%s' (attempt %d/%d), retrying in %ds...",
+                                venue_key, attempt + 1, max_retries, delay,
+                            )
+                            await asyncio.sleep(delay)
+                            continue
+                        else:
+                            msg = (
+                                f"DBLP API server error for venue '{venue_key}' "
+                                f"after {max_retries} retries (DBLP may be temporarily unavailable)"
+                            )
+                            logger.error(msg)
+                            raise DblpFetchError(msg)
+
+                    response.raise_for_status()
+            except httpx.TimeoutException as exc:
+                msg = f"DBLP API timeout for venue '{venue_key}': {exc}"
+                logger.error(msg)
+                raise DblpFetchError(msg) from exc
+            except httpx.HTTPStatusError as exc:
+                last_exc = exc
+                if attempt < max_retries - 1 and exc.response.status_code >= 500:
+                    delay = (attempt + 1) * 2
+                    logger.warning(
+                        "DBLP API HTTP %d for '%s' (attempt %d/%d), retrying in %ds...",
+                        exc.response.status_code, venue_key, attempt + 1, max_retries, delay,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                msg = (
+                    f"DBLP API HTTP error for venue '{venue_key}': "
+                    f"{exc.response.status_code} {exc.response.reason_phrase}"
+                )
+                logger.error(msg)
+                raise DblpFetchError(msg) from exc
+            except httpx.HTTPError as exc:
+                msg = f"DBLP API request failed for venue '{venue_key}': {exc}"
+                logger.error(msg)
+                raise DblpFetchError(msg) from exc
+
+            try:
+                data = response.json()
+            except Exception as exc:
+                msg = f"DBLP API returned invalid JSON for venue '{venue_key}'"
+                logger.error(msg)
+                raise DblpFetchError(msg) from exc
+
+            return self._extract_hits(data, venue_key)
+
+        # Should not reach here, but just in case
+        msg = f"DBLP API failed after {max_retries} retries for venue '{venue_key}'"
+        raise DblpFetchError(msg) from last_exc
 
     def _extract_hits(
         self, data: dict[str, Any], venue_key: str
@@ -208,12 +411,24 @@ class DblpFetcher:
         Raises
         ------
         DblpFetchError
-            If the response structure is unexpected.
+            If the response structure is unexpected or the API reports an error.
         """
         try:
             result = data["result"]
+
+            # Check DBLP internal status code
+            api_status = result.get("status", {})
+            api_code = api_status.get("@code", "")
+            if str(api_code) == "-1":
+                api_text = api_status.get("text", "Unknown Error")
+                msg = f"DBLP API internal error for venue '{venue_key}': {api_text} (DBLP may be temporarily unavailable)"
+                logger.error(msg)
+                raise DblpFetchError(msg)
+
             hits_section = result["hits"]
             total = int(hits_section["@total"])
+        except DblpFetchError:
+            raise
         except (KeyError, TypeError, ValueError) as exc:
             msg = f"Unexpected DBLP response structure for venue '{venue_key}'"
             logger.error(msg)
@@ -548,6 +763,106 @@ def _extract_crossref_year(item: dict[str, Any]) -> int:
                 except (ValueError, TypeError):
                     continue
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Metadata Enricher — Supplement abstract & citations via Semantic Scholar
+# ---------------------------------------------------------------------------
+
+
+class MetadataEnricher:
+    """Enrich paper metadata with abstract and citation count from Semantic Scholar.
+
+    DBLP does not provide abstracts or citation counts. This class uses the
+    Semantic Scholar batch API to fill in those fields for better Q-Score
+    calculation and LLM relevance evaluation.
+    """
+
+    # S2 batch endpoint: up to 500 papers per request
+    _BATCH_SIZE = 500
+    _S2_BATCH_URL = "https://api.semanticscholar.org/graph/v1/paper/batch"
+    _FIELDS = "abstract,citationCount,externalIds"
+
+    def __init__(self, timeout: float = 60.0) -> None:
+        self.timeout = timeout
+
+    async def enrich(self, papers: list[PaperMetadata]) -> list[PaperMetadata]:
+        """Enrich papers with abstract and citation_count from Semantic Scholar.
+
+        Papers that already have an abstract are skipped.
+        Failures are logged but do not raise — papers are returned as-is.
+        """
+        # Only enrich papers missing abstract
+        to_enrich = [p for p in papers if not p.abstract]
+        if not to_enrich:
+            logger.info("All %d papers already have abstracts, skipping enrichment", len(papers))
+            return papers
+
+        logger.info("Enriching %d/%d papers via Semantic Scholar...", len(to_enrich), len(papers))
+
+        # Build DOI -> paper index
+        doi_to_paper: dict[str, PaperMetadata] = {p.doi: p for p in to_enrich}
+
+        # Process in batches
+        doi_list = list(doi_to_paper.keys())
+        for i in range(0, len(doi_list), self._BATCH_SIZE):
+            batch_dois = doi_list[i : i + self._BATCH_SIZE]
+            await self._enrich_batch(batch_dois, doi_to_paper)
+
+        enriched_count = sum(1 for p in to_enrich if p.abstract)
+        logger.info(
+            "Enrichment complete: %d/%d papers now have abstracts",
+            enriched_count, len(to_enrich),
+        )
+        return papers
+
+    async def _enrich_batch(
+        self, dois: list[str], doi_to_paper: dict[str, PaperMetadata]
+    ) -> None:
+        """Enrich a batch of papers via the S2 batch API."""
+        ids = [f"DOI:{doi}" for doi in dois]
+        payload = {"ids": ids}
+        params = {"fields": self._FIELDS}
+
+        try:
+            async with httpx.AsyncClient(timeout=self.timeout) as client:
+                response = await client.post(
+                    self._S2_BATCH_URL, json=payload, params=params
+                )
+                response.raise_for_status()
+                results = response.json()
+        except Exception as exc:
+            logger.warning("Semantic Scholar batch enrichment failed: %s", exc)
+            return
+
+        if not isinstance(results, list):
+            logger.warning("Semantic Scholar batch returned non-list response")
+            return
+
+        for item in results:
+            if item is None or not isinstance(item, dict):
+                continue
+
+            # Match back to paper by DOI
+            ext_ids = item.get("externalIds", {})
+            doi = ext_ids.get("DOI") if isinstance(ext_ids, dict) else None
+            if not doi or doi not in doi_to_paper:
+                continue
+
+            paper = doi_to_paper[doi]
+
+            # Fill abstract
+            abstract = item.get("abstract")
+            if abstract and isinstance(abstract, str) and not paper.abstract:
+                paper.abstract = abstract
+
+            # Fill citation count
+            citation_count = item.get("citationCount")
+            if citation_count is not None and paper.citation_count is None:
+                try:
+                    paper.citation_count = int(citation_count)
+                except (ValueError, TypeError):
+                    pass
 
 
 # ---------------------------------------------------------------------------

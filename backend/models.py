@@ -168,6 +168,8 @@ class TaskProgress(BaseModel):
     completed: int = 0
     failed: int = 0
     total: int = 0
+    status: str = "running"  # running | fetching | filtering | ranking | downloading | done | error | no_results
+    message: str = ""
 
 
 class Subscription(BaseModel):

@@ -1,209 +1,172 @@
 /**
- * Task submission form component.
- *
- * Allows users to create a new paper-fetching task by specifying:
- * - Source type: Conference (venue_key) or Journal (ISSN)
- * - Keywords (comma-separated)
- * - Research topic description
- *
- * Requirements: 13.1, 13.2
+ * Compact task submission form.
  */
 
 import { useState } from "react";
 import { createTask } from "../api/client";
 import type { CreateTaskRequest } from "../types";
 
-type SourceType = "conference" | "journal";
+const CONFERENCES = [
+  { key: "chi", name: "CHI", pattern: "conf/chi/chi{year}" },
+  { key: "uist", name: "UIST", pattern: "conf/uist/uist{year}" },
+  { key: "cscw", name: "CSCW", pattern: "conf/cscw/cscw{year}" },
+  { key: "ubicomp", name: "UbiComp", pattern: "conf/ubicomp/ubicomp{year}" },
+  { key: "iui", name: "IUI", pattern: "conf/iui/iui{year}" },
+  { key: "dis", name: "DIS", pattern: "conf/dis/dis{year}" },
+  { key: "mobilehci", name: "MobileHCI", pattern: "conf/mhci/mhci{year}" },
+  { key: "icml", name: "ICML", pattern: "conf/icml/icml{year}" },
+  { key: "nips", name: "NeurIPS", pattern: "conf/nips/neurips{year}" },
+  { key: "iclr", name: "ICLR", pattern: "conf/iclr/iclr{year}" },
+  { key: "acl", name: "ACL", pattern: "conf/acl/acl{year}" },
+  { key: "emnlp", name: "EMNLP", pattern: "conf/emnlp/emnlp{year}" },
+  { key: "cvpr", name: "CVPR", pattern: "conf/cvpr/cvpr{year}" },
+  { key: "iccv", name: "ICCV", pattern: "conf/iccv/iccv{year}" },
+  { key: "aaai", name: "AAAI", pattern: "conf/aaai/aaai{year}" },
+  { key: "ijcai", name: "IJCAI", pattern: "conf/ijcai/ijcai{year}" },
+];
+
+const NOW = new Date().getFullYear();
+const YEARS = Array.from({ length: 10 }, (_, i) => NOW - i);
 
 export interface TaskFormProps {
-  /** Called after a task is successfully created. */
   onTaskCreated?: () => void;
 }
 
 export function TaskForm({ onTaskCreated }: TaskFormProps) {
-  const [sourceType, setSourceType] = useState<SourceType>("conference");
-  const [venueKey, setVenueKey] = useState("");
-  const [issn, setIssn] = useState("");
+  const [selected, setSelected] = useState<string[]>([]);
+  const [yearStart, setYearStart] = useState(NOW);
+  const [yearEnd, setYearEnd] = useState(NOW);
+  const [customKey, setCustomKey] = useState("");
   const [keywords, setKeywords] = useState("");
-  const [researchTopic, setResearchTopic] = useState("");
+  const [topic, setTopic] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [feedback, setFeedback] = useState<{
-    type: "success" | "error";
-    message: string;
-  } | null>(null);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const toggle = (key: string) =>
+    setSelected((p) => (p.includes(key) ? p.filter((k) => k !== key) : [...p, key]));
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setFeedback(null);
+    setMsg(null);
     setSubmitting(true);
 
+    const kws = keywords.split(",").map((k) => k.trim()).filter(Boolean);
+
     try {
-      const keywordList = keywords
-        .split(",")
-        .map((k) => k.trim())
-        .filter((k) => k.length > 0);
-
-      const request: CreateTaskRequest = {
-        keywords: keywordList.length > 0 ? keywordList : undefined,
-        research_topic: researchTopic.trim() || undefined,
-      };
-
-      if (sourceType === "conference") {
-        if (!venueKey.trim()) {
-          setFeedback({ type: "error", message: "请输入会议 Key（如 conf/chi/chi2024）" });
-          setSubmitting(false);
-          return;
-        }
-        request.venue_key = venueKey.trim();
+      const venueKeys: string[] = [];
+      if (customKey.trim()) {
+        venueKeys.push(customKey.trim());
       } else {
-        if (!issn.trim()) {
-          setFeedback({ type: "error", message: "请输入期刊 ISSN" });
-          setSubmitting(false);
-          return;
+        const y0 = Math.min(yearStart, yearEnd);
+        const y1 = Math.max(yearStart, yearEnd);
+        for (const ck of selected) {
+          const conf = CONFERENCES.find((c) => c.key === ck);
+          if (conf) for (let y = y0; y <= y1; y++) venueKeys.push(conf.pattern.replace("{year}", String(y)));
         }
-        request.issn = issn.trim();
       }
 
-      const response = await createTask(request);
-      setFeedback({
-        type: "success",
-        message: `任务已创建！ID: ${response.id}`,
-      });
+      if (!venueKeys.length) {
+        setMsg({ ok: false, text: "请选择会议或输入自定义 Key" });
+        setSubmitting(false);
+        return;
+      }
 
-      // Reset form
-      setVenueKey("");
-      setIssn("");
-      setKeywords("");
-      setResearchTopic("");
+      for (const vk of venueKeys) {
+        const req: CreateTaskRequest = {
+          venue_key: vk,
+          keywords: kws.length ? kws : undefined,
+          research_topic: topic.trim() || undefined,
+        };
+        await createTask(req);
+      }
 
+      setMsg({ ok: true, text: `已提交 ${venueKeys.length} 个抓取任务` });
+      setSelected([]);
+      setCustomKey("");
       onTaskCreated?.();
     } catch (err) {
-      setFeedback({
-        type: "error",
-        message: err instanceof Error ? err.message : "任务创建失败",
-      });
+      setMsg({ ok: false, text: err instanceof Error ? err.message : "提交失败" });
     } finally {
       setSubmitting(false);
     }
   };
 
   return (
-    <form onSubmit={handleSubmit} className="bg-white rounded-lg shadow p-6 space-y-4">
-      <h3 className="text-lg font-semibold text-gray-900">提交抓取任务</h3>
+    <form onSubmit={handleSubmit} className="bg-white rounded-lg shadow p-4 space-y-3">
+      <div className="flex items-center justify-between">
+        <h3 className="text-sm font-semibold text-gray-800">新建抓取任务</h3>
+        {msg && (
+          <span className={`text-xs px-2 py-0.5 rounded ${msg.ok ? "bg-green-50 text-green-700" : "bg-red-50 text-red-700"}`}>
+            {msg.text}
+          </span>
+        )}
+      </div>
 
-      {/* Source type toggle */}
+      {/* Conference chips */}
       <div>
-        <label className="block text-sm font-medium text-gray-700 mb-2">
-          数据来源
-        </label>
-        <div className="flex gap-4">
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="radio"
-              name="sourceType"
-              value="conference"
-              checked={sourceType === "conference"}
-              onChange={() => setSourceType("conference")}
-              className="text-blue-600"
-            />
-            <span className="text-sm text-gray-700">会议 (Conference)</span>
-          </label>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="radio"
-              name="sourceType"
-              value="journal"
-              checked={sourceType === "journal"}
-              onChange={() => setSourceType("journal")}
-              className="text-blue-600"
-            />
-            <span className="text-sm text-gray-700">期刊 (Journal)</span>
-          </label>
+        <div className="text-xs text-gray-500 mb-1.5">选择会议</div>
+        <div className="flex flex-wrap gap-1.5">
+          {CONFERENCES.map((c) => (
+            <button
+              key={c.key}
+              type="button"
+              onClick={() => toggle(c.key)}
+              className={`px-2.5 py-1 rounded-full text-xs font-medium transition-all ${
+                selected.includes(c.key)
+                  ? "bg-blue-500 text-white shadow-sm"
+                  : "bg-gray-100 text-gray-600 hover:bg-gray-200"
+              }`}
+            >
+              {c.name}
+            </button>
+          ))}
         </div>
       </div>
 
-      {/* Venue key or ISSN input */}
-      {sourceType === "conference" ? (
+      {/* Year range + custom key in one row */}
+      <div className="grid grid-cols-2 gap-3">
         <div>
-          <label htmlFor="venue-key" className="block text-sm font-medium text-gray-700 mb-1">
-            会议 Key
-          </label>
-          <input
-            id="venue-key"
-            type="text"
-            value={venueKey}
-            onChange={(e) => setVenueKey(e.target.value)}
-            placeholder="例如: conf/chi/chi2024"
-            className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-          />
+          <div className="text-xs text-gray-500 mb-1">年份范围</div>
+          <div className="flex items-center gap-1.5">
+            <select value={yearStart} onChange={(e) => setYearStart(+e.target.value)}
+              className="flex-1 border rounded px-2 py-1.5 text-xs">
+              {YEARS.map((y) => <option key={y} value={y}>{y}</option>)}
+            </select>
+            <span className="text-gray-400 text-xs">→</span>
+            <select value={yearEnd} onChange={(e) => setYearEnd(+e.target.value)}
+              className="flex-1 border rounded px-2 py-1.5 text-xs">
+              {YEARS.map((y) => <option key={y} value={y}>{y}</option>)}
+            </select>
+          </div>
         </div>
-      ) : (
         <div>
-          <label htmlFor="issn" className="block text-sm font-medium text-gray-700 mb-1">
-            期刊 ISSN
-          </label>
-          <input
-            id="issn"
-            type="text"
-            value={issn}
-            onChange={(e) => setIssn(e.target.value)}
-            placeholder="例如: 1234-5678"
-            className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-          />
+          <div className="text-xs text-gray-500 mb-1">自定义 Key（可选，覆盖上方选择）</div>
+          <input type="text" value={customKey} onChange={(e) => setCustomKey(e.target.value)}
+            placeholder="conf/chi/chi2024"
+            className="w-full border rounded px-2 py-1.5 text-xs" />
         </div>
-      )}
-
-      {/* Keywords input */}
-      <div>
-        <label htmlFor="keywords" className="block text-sm font-medium text-gray-700 mb-1">
-          关键词（逗号分隔）
-        </label>
-        <input
-          id="keywords"
-          type="text"
-          value={keywords}
-          onChange={(e) => setKeywords(e.target.value)}
-          placeholder="例如: LLM, HCI, user study"
-          className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-        />
       </div>
 
-      {/* Research topic textarea */}
-      <div>
-        <label htmlFor="research-topic" className="block text-sm font-medium text-gray-700 mb-1">
-          研究方向描述
-        </label>
-        <textarea
-          id="research-topic"
-          value={researchTopic}
-          onChange={(e) => setResearchTopic(e.target.value)}
-          placeholder="描述您的研究方向，用于 LLM 语义相关性评估..."
-          rows={3}
-          className="w-full border border-gray-300 rounded-md px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
-        />
+      {/* Keywords + topic in one row */}
+      <div className="grid grid-cols-2 gap-3">
+        <div>
+          <div className="text-xs text-gray-500 mb-1">关键词过滤（逗号分隔，可选）</div>
+          <input type="text" value={keywords} onChange={(e) => setKeywords(e.target.value)}
+            placeholder="LLM, HCI, user study"
+            className="w-full border rounded px-2 py-1.5 text-xs" />
+        </div>
+        <div>
+          <div className="text-xs text-gray-500 mb-1">研究方向（可选，用于 AI 评分）</div>
+          <input type="text" value={topic} onChange={(e) => setTopic(e.target.value)}
+            placeholder="大语言模型在人机交互中的应用"
+            className="w-full border rounded px-2 py-1.5 text-xs" />
+        </div>
       </div>
 
-      {/* Feedback message */}
-      {feedback && (
-        <div
-          role="alert"
-          className={`text-sm px-3 py-2 rounded ${
-            feedback.type === "success"
-              ? "bg-green-50 text-green-700 border border-green-200"
-              : "bg-red-50 text-red-700 border border-red-200"
-          }`}
-        >
-          {feedback.message}
-        </div>
-      )}
-
-      {/* Submit button */}
-      <button
-        type="submit"
-        disabled={submitting}
-        className="w-full bg-blue-600 text-white py-2 px-4 rounded-md text-sm font-medium hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-      >
-        {submitting ? "提交中..." : "提交任务"}
+      <button type="submit" disabled={submitting}
+        className="w-full bg-blue-600 text-white py-2 rounded text-xs font-medium hover:bg-blue-700 disabled:opacity-50 transition-colors flex items-center justify-center gap-2">
+        {submitting && <span className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />}
+        {submitting ? "提交中..." : "开始抓取"}
       </button>
     </form>
   );

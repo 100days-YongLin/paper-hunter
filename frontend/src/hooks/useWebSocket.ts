@@ -62,8 +62,18 @@ export function useWebSocket(autoConnect = true): UseWebSocketResult {
     ws.onmessage = (event) => {
       if (!mountedRef.current) return;
       try {
-        const data = JSON.parse(event.data) as TaskProgress;
-        setProgress(data);
+        const message = JSON.parse(event.data);
+        // 后端发送的格式是 { type, task_id, progress: {...} }
+        if (message.type === "task_progress" && message.progress) {
+          const progressData: TaskProgress = {
+            task_id: message.task_id,
+            ...message.progress,
+          };
+          setProgress(progressData);
+        } else if (message.task_id !== undefined) {
+          // 兼容直接发送 TaskProgress 的情况
+          setProgress(message as TaskProgress);
+        }
       } catch {
         // Ignore malformed messages
       }

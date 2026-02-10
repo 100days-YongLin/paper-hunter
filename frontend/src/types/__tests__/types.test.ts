@@ -188,6 +188,8 @@ describe("TaskProgress type", () => {
       completed: 30,
       failed: 2,
       total: 50,
+      status: "downloading",
+      message: "正在下载论文...",
     };
 
     expect(progress.discovered).toBe(50);

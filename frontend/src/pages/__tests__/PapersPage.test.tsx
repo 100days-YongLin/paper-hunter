@@ -2,7 +2,7 @@
  * Tests for the Papers page and its sub-components:
  * - PaperCard: displays paper data, Q-Score color, status, actions
  * - PaperFilters: search, filter, and sort controls
- * - PapersPage: integration of filters + paper list + approve/retry
+ * - PapersPage: integration of filters + paper list + retry
  *
  * Requirements: 14.1, 14.2, 14.3, 14.4, 14.5, 4.5
  */
@@ -25,12 +25,12 @@ vi.mock("../../api/client", () => ({
   getPaperPdfUrl: vi.fn((doi: string) => `http://localhost:8000/api/papers/${encodeURIComponent(doi)}/pdf`),
   approvePapers: vi.fn(),
   retryDownload: vi.fn(),
+  batchRetryDownloads: vi.fn(),
 }));
 
-import { listPapers, approvePapers, retryDownload } from "../../api/client";
+import { listPapers, retryDownload } from "../../api/client";
 
 const mockListPapers = vi.mocked(listPapers);
-const mockApprovePapers = vi.mocked(approvePapers);
 const mockRetryDownload = vi.mocked(retryDownload);
 
 // ---------------------------------------------------------------------------
@@ -217,7 +217,6 @@ describe("PaperFilters", () => {
     expect(screen.getByTestId("year-input")).toBeInTheDocument();
     expect(screen.getByTestId("min-qscore-input")).toBeInTheDocument();
     expect(screen.getByTestId("max-qscore-input")).toBeInTheDocument();
-    expect(screen.getByTestId("topic-input")).toBeInTheDocument();
     expect(screen.getByTestId("sort-by-select")).toBeInTheDocument();
     expect(screen.getByTestId("sort-order-btn")).toBeInTheDocument();
   });
@@ -250,15 +249,6 @@ describe("PaperFilters", () => {
 
     fireEvent.change(screen.getByTestId("max-qscore-input"), { target: { value: "80" } });
     expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ max_qscore: 80 }));
-  });
-
-  it("calls onChange when topic tag changes", () => {
-    const onChange = vi.fn();
-    const params: ListPapersParams = { sort_by: "qscore", sort_order: "desc" };
-    render(<PaperFilters params={params} onChange={onChange} />);
-
-    fireEvent.change(screen.getByTestId("topic-input"), { target: { value: "方法类" } });
-    expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ topic_tag: "方法类" }));
   });
 
   it("calls onChange when sort-by changes", () => {
@@ -301,11 +291,10 @@ describe("PaperFilters", () => {
 // ---------------------------------------------------------------------------
 
 describe("PapersPage", () => {
-  it("renders search and filter controls", async () => {
+  it("renders filter controls", async () => {
     mockListPapers.mockResolvedValue([]);
     render(<PapersPage />);
 
-    expect(screen.getByText("论文浏览")).toBeInTheDocument();
     expect(screen.getByTestId("paper-filters")).toBeInTheDocument();
     expect(screen.getByTestId("search-input")).toBeInTheDocument();
   });
@@ -404,41 +393,6 @@ describe("PapersPage", () => {
     expect(link).toHaveAttribute("href", expect.stringContaining("/api/papers/"));
   });
 
-  it("shows approve checkbox for pending_review papers and handles approval", async () => {
-    const papers = [
-      makePaper({
-        doi: "10.1145/pending1",
-        metadata: { doi: "10.1145/pending1", title: "Pending Paper", authors: ["Author"], year: 2024, venue: "CHI", source: "dblp" },
-        status: PaperStatus.PENDING_REVIEW,
-      }),
-    ];
-    mockListPapers.mockResolvedValue(papers);
-    mockApprovePapers.mockResolvedValue({ task_id: "current", approved_count: 1, dois: ["10.1145/pending1"] });
-
-    render(<PapersPage />);
-
-    await waitFor(() => {
-      expect(screen.getByTestId("approve-checkbox")).toBeInTheDocument();
-    });
-
-    // Select the paper
-    fireEvent.click(screen.getByTestId("approve-checkbox"));
-
-    // Approve bar should appear
-    await waitFor(() => {
-      expect(screen.getByTestId("approve-btn")).toBeInTheDocument();
-    });
-
-    expect(screen.getByText(/已选择 1 篇论文/)).toBeInTheDocument();
-
-    // Click approve
-    fireEvent.click(screen.getByTestId("approve-btn"));
-
-    await waitFor(() => {
-      expect(mockApprovePapers).toHaveBeenCalledWith("current", ["10.1145/pending1"]);
-    });
-  });
-
   it("shows retry button for failed papers and handles retry", async () => {
     const papers = [
       makePaper({
@@ -468,10 +422,8 @@ describe("PapersPage", () => {
     render(<PapersPage />);
 
     await waitFor(() => {
-      expect(screen.getByTestId("empty-state")).toBeInTheDocument();
+      expect(screen.getByText("暂无论文")).toBeInTheDocument();
     });
-
-    expect(screen.getByText("暂无论文")).toBeInTheDocument();
   });
 
   it("shows error message when API call fails", async () => {
@@ -480,6 +432,20 @@ describe("PapersPage", () => {
 
     await waitFor(() => {
       expect(screen.getByRole("alert")).toHaveTextContent("Network error");
+    });
+  });
+
+  it("shows failed tab with count", async () => {
+    const papers = [
+      makePaper({ doi: "10.1145/ok1", status: PaperStatus.DOWNLOADED }),
+      makePaper({ doi: "10.1145/fail1", status: PaperStatus.FAILED }),
+    ];
+    mockListPapers.mockResolvedValue(papers);
+
+    render(<PapersPage />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/失败 \(1\)/)).toBeInTheDocument();
     });
   });
 });

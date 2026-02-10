@@ -33,6 +33,7 @@ class WebSocketManager:
 
     def __init__(self) -> None:
         self._active_connections: List[WebSocket] = []
+        self._latest_progress: Dict[str, Dict[str, Any]] = {}  # task_id -> last progress data
 
     @property
     def active_connections(self) -> List[WebSocket]:
@@ -42,10 +43,7 @@ class WebSocketManager:
     async def connect(self, websocket: WebSocket) -> None:
         """Accept and track a new WebSocket connection.
 
-        Parameters
-        ----------
-        websocket:
-            The incoming WebSocket connection to accept and track.
+        Sends any cached progress data immediately upon connection.
         """
         await websocket.accept()
         self._active_connections.append(websocket)
@@ -53,6 +51,13 @@ class WebSocketManager:
             "WebSocket client connected. Total connections: %d",
             len(self._active_connections),
         )
+
+        # Send cached progress for all active tasks
+        for task_id, data in self._latest_progress.items():
+            try:
+                await websocket.send_json(data)
+            except Exception as exc:
+                logger.warning("Failed to send cached progress to new client: %s", exc)
 
     def disconnect(self, websocket: WebSocket) -> None:
         """Remove a disconnected WebSocket from the active connections.
@@ -74,22 +79,14 @@ class WebSocketManager:
     async def broadcast_progress(self, task_id: str, progress: TaskProgress) -> None:
         """Broadcast task progress update to all connected clients.
 
-        Serializes the TaskProgress model to JSON and sends it to every
-        active WebSocket connection. Disconnected clients are removed
-        automatically.
-
-        Parameters
-        ----------
-        task_id:
-            The task identifier (included in the progress data).
-        progress:
-            The TaskProgress model containing current progress counters.
+        Also caches the latest progress so new clients get it immediately.
         """
         data: Dict[str, Any] = {
             "type": "task_progress",
             "task_id": task_id,
             "progress": progress.model_dump(),
         }
+        self._latest_progress[task_id] = data
         await self.broadcast_json(data)
 
     async def broadcast_json(self, data: Dict[str, Any]) -> None:

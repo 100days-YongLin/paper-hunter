@@ -24,6 +24,8 @@ vi.mock("../../api/client", () => ({
   WS_BASE_URL: "ws://localhost:8000",
   createTask: vi.fn(),
   listTasks: vi.fn(),
+  getCfStatus: vi.fn().mockResolvedValue({ status: "idle", message: "", has_valid_session: false, expires_at: null }),
+  triggerCfVerify: vi.fn(),
 }));
 
 // Mock the WebSocket hook so tests don't try to open real connections
@@ -65,108 +67,45 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 describe("TaskForm", () => {
-  it("renders the form with all required fields", () => {
+  it("renders the form with conference chips and submit button", () => {
     render(<TaskForm />);
 
-    expect(screen.getByText("提交抓取任务")).toBeInTheDocument();
-    expect(screen.getByText("会议 (Conference)")).toBeInTheDocument();
-    expect(screen.getByText("期刊 (Journal)")).toBeInTheDocument();
-    expect(screen.getByLabelText("会议 Key")).toBeInTheDocument();
-    expect(screen.getByLabelText("关键词（逗号分隔）")).toBeInTheDocument();
-    expect(screen.getByLabelText("研究方向描述")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "提交任务" })).toBeInTheDocument();
+    expect(screen.getByText("新建抓取任务")).toBeInTheDocument();
+    expect(screen.getByText("选择会议")).toBeInTheDocument();
+    expect(screen.getByText("CHI")).toBeInTheDocument();
+    expect(screen.getByText("UIST")).toBeInTheDocument();
+    expect(screen.getByText("开始抓取")).toBeInTheDocument();
   });
 
-  it("switches between conference and journal input", () => {
+  it("shows error when no conference selected and no custom key", async () => {
     render(<TaskForm />);
 
-    // Default: conference input visible
-    expect(screen.getByLabelText("会议 Key")).toBeInTheDocument();
-
-    // Switch to journal
-    fireEvent.click(screen.getByText("期刊 (Journal)"));
-    expect(screen.getByLabelText("期刊 ISSN")).toBeInTheDocument();
-
-    // Switch back to conference
-    fireEvent.click(screen.getByText("会议 (Conference)"));
-    expect(screen.getByLabelText("会议 Key")).toBeInTheDocument();
-  });
-
-  it("shows validation error when venue key is empty", async () => {
-    render(<TaskForm />);
-
-    fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+    fireEvent.click(screen.getByText("开始抓取"));
 
     await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent(
-        "请输入会议 Key（如 conf/chi/chi2024）"
-      );
+      expect(screen.getByText("请选择会议或输入自定义 Key")).toBeInTheDocument();
     });
 
     expect(mockCreateTask).not.toHaveBeenCalled();
   });
 
-  it("shows validation error when ISSN is empty", async () => {
-    render(<TaskForm />);
-
-    fireEvent.click(screen.getByText("期刊 (Journal)"));
-    fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
-
-    await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("请输入期刊 ISSN");
-    });
-
-    expect(mockCreateTask).not.toHaveBeenCalled();
-  });
-
-  it("submits a conference task via API and shows success", async () => {
+  it("submits tasks when conferences are selected", async () => {
     mockCreateTask.mockResolvedValue({ id: "task-abc123", status: "pending" });
 
     render(<TaskForm />);
 
-    fireEvent.change(screen.getByLabelText("会议 Key"), {
-      target: { value: "conf/chi/chi2024" },
-    });
-    fireEvent.change(screen.getByLabelText("关键词（逗号分隔）"), {
-      target: { value: "LLM, HCI" },
-    });
-    fireEvent.change(screen.getByLabelText("研究方向描述"), {
-      target: { value: "大语言模型在人机交互中的应用" },
-    });
+    // Select CHI conference
+    fireEvent.click(screen.getByText("CHI"));
 
-    fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+    fireEvent.click(screen.getByText("开始抓取"));
 
     await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("任务已创建！ID: task-abc123");
+      expect(mockCreateTask).toHaveBeenCalled();
     });
 
-    expect(mockCreateTask).toHaveBeenCalledWith({
-      venue_key: "conf/chi/chi2024",
-      keywords: ["LLM", "HCI"],
-      research_topic: "大语言模型在人机交互中的应用",
-    });
-  });
-
-  it("submits a journal task via API", async () => {
-    mockCreateTask.mockResolvedValue({ id: "task-j1", status: "pending" });
-
-    render(<TaskForm />);
-
-    fireEvent.click(screen.getByText("期刊 (Journal)"));
-    fireEvent.change(screen.getByLabelText("期刊 ISSN"), {
-      target: { value: "1234-5678" },
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
-
+    // Should show success message
     await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("任务已创建！ID: task-j1");
-    });
-
-    expect(mockCreateTask).toHaveBeenCalledWith({
-      issn: "1234-5678",
-      keywords: undefined,
-      research_topic: undefined,
+      expect(screen.getByText(/已提交/)).toBeInTheDocument();
     });
   });
 
@@ -175,13 +114,12 @@ describe("TaskForm", () => {
 
     render(<TaskForm />);
 
-    fireEvent.change(screen.getByLabelText("会议 Key"), {
-      target: { value: "conf/chi/chi2024" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+    // Select a conference
+    fireEvent.click(screen.getByText("CHI"));
+    fireEvent.click(screen.getByText("开始抓取"));
 
     await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("HTTP 500: Internal Server Error");
+      expect(screen.getByText("HTTP 500: Internal Server Error")).toBeInTheDocument();
     });
   });
 });
@@ -191,15 +129,6 @@ describe("TaskForm", () => {
 // ---------------------------------------------------------------------------
 
 describe("TaskList", () => {
-  it("shows loading state initially", () => {
-    // Make listTasks hang so we can see loading state
-    mockListTasks.mockReturnValue(new Promise(() => {}));
-
-    render(<TaskList />);
-
-    expect(screen.getByText("加载中...")).toBeInTheDocument();
-  });
-
   it("displays tasks after loading", async () => {
     const mockTasks: FetchTask[] = [
       {
@@ -212,50 +141,32 @@ describe("TaskList", () => {
         created_at: "2024-06-15T10:30:00Z",
         status: "completed",
       },
-      {
-        id: "task-xyz98765",
-        venue_key: null,
-        issn: "1234-5678",
-        keywords: [],
-        research_topic: null,
-        weights: { relevance: 0.35, citation: 0.25, recency: 0.15, venue: 0.25 },
-        created_at: "2024-06-16T08:00:00Z",
-        status: "running",
-      },
     ];
     mockListTasks.mockResolvedValue(mockTasks);
 
     render(<TaskList />);
 
     await waitFor(() => {
-      expect(screen.getByText("task-abc...")).toBeInTheDocument();
+      expect(screen.getByText("conf/chi/chi2024")).toBeInTheDocument();
     });
 
-    expect(screen.getByText("conf/chi/chi2024")).toBeInTheDocument();
     expect(screen.getByText("LLM, HCI")).toBeInTheDocument();
-    expect(screen.getByText("已完成")).toBeInTheDocument();
-    expect(screen.getByText("1234-5678")).toBeInTheDocument();
-    expect(screen.getByText("运行中")).toBeInTheDocument();
+    expect(screen.getByText("完成")).toBeInTheDocument();
   });
 
-  it("shows empty state when no tasks exist", async () => {
+  it("renders nothing when no tasks exist", async () => {
     mockListTasks.mockResolvedValue([]);
 
-    render(<TaskList />);
+    const { container } = render(<TaskList />);
 
+    // The compact TaskList renders nothing when empty
     await waitFor(() => {
-      expect(screen.getByText("暂无任务")).toBeInTheDocument();
+      expect(mockListTasks).toHaveBeenCalled();
     });
-  });
 
-  it("shows error when API call fails", async () => {
-    mockListTasks.mockRejectedValue(new Error("Network error"));
-
-    render(<TaskList />);
-
-    await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("Network error");
-    });
+    // Wait for loading to finish, then check it's empty
+    await new Promise((r) => setTimeout(r, 100));
+    expect(container.textContent).toBe("");
   });
 
   it("refreshes when refreshTrigger changes", async () => {
@@ -284,7 +195,7 @@ describe("TaskProgress", () => {
     render(<TaskProgress />);
 
     expect(screen.getByText("实时进度")).toBeInTheDocument();
-    expect(screen.getByText("等待任务进度数据...")).toBeInTheDocument();
+    expect(screen.getByText("等待任务启动...")).toBeInTheDocument();
   });
 
   it("shows progress data from WebSocket", () => {
@@ -295,6 +206,8 @@ describe("TaskProgress", () => {
       completed: 35,
       failed: 5,
       total: 100,
+      status: "downloading",
+      message: "下载进度: 35 完成, 5 失败",
     };
 
     mockUseWebSocket.mockReturnValue({
@@ -305,13 +218,11 @@ describe("TaskProgress", () => {
 
     render(<TaskProgress />);
 
-    expect(screen.getByText("task-ws-1")).toBeInTheDocument();
     // Check summary stats
     expect(screen.getByText("50")).toBeInTheDocument();
     expect(screen.getByText("10")).toBeInTheDocument();
     expect(screen.getByText("35")).toBeInTheDocument();
     expect(screen.getByText("5")).toBeInTheDocument();
-    // Check progress bar labels
     expect(screen.getByText("已连接")).toBeInTheDocument();
   });
 
@@ -323,11 +234,12 @@ describe("TaskProgress", () => {
       completed: 10,
       failed: 2,
       total: 40,
+      status: "downloading",
+      message: "",
     };
 
     render(<TaskProgress progress={externalProgress} />);
 
-    expect(screen.getByText("task-ext-1")).toBeInTheDocument();
     expect(screen.getByText("20")).toBeInTheDocument();
   });
 
@@ -340,7 +252,7 @@ describe("TaskProgress", () => {
 
     render(<TaskProgress />);
 
-    expect(screen.getByText("连接中...")).toBeInTheDocument();
+    expect(screen.getByText("连接中")).toBeInTheDocument();
   });
 
   it("renders progress bars with correct percentages", () => {
@@ -351,6 +263,8 @@ describe("TaskProgress", () => {
       completed: 50,
       failed: 0,
       total: 100,
+      status: "done",
+      message: "任务完成！",
     };
 
     mockUseWebSocket.mockReturnValue({
@@ -362,12 +276,11 @@ describe("TaskProgress", () => {
     render(<TaskProgress />);
 
     const progressBars = screen.getAllByRole("progressbar");
-    expect(progressBars.length).toBe(4);
+    expect(progressBars.length).toBe(1);
 
-    // Check discovered bar (50/100 = 50%)
-    const discoveredBar = progressBars[0];
-    expect(discoveredBar).toHaveAttribute("aria-valuenow", "50");
-    expect(discoveredBar).toHaveAttribute("aria-valuemax", "100");
+    const downloadBar = progressBars[0];
+    expect(downloadBar).toHaveAttribute("aria-valuenow", "50");
+    expect(downloadBar).toHaveAttribute("aria-valuemax", "100");
   });
 });
 
@@ -376,15 +289,14 @@ describe("TaskProgress", () => {
 // ---------------------------------------------------------------------------
 
 describe("TasksPage", () => {
-  it("renders all three sub-components", async () => {
+  it("renders form, CF verification, and progress components", async () => {
     mockListTasks.mockResolvedValue([]);
 
     render(<TasksPage />);
 
-    expect(screen.getByText("任务管理")).toBeInTheDocument();
-    expect(screen.getByText("提交抓取任务")).toBeInTheDocument();
+    expect(screen.getByText("新建抓取任务")).toBeInTheDocument();
     expect(screen.getByText("实时进度")).toBeInTheDocument();
-    expect(screen.getByText("任务列表")).toBeInTheDocument();
+    expect(screen.getByText("ACM 下载")).toBeInTheDocument();
   });
 
   it("refreshes task list after form submission", async () => {
@@ -393,18 +305,14 @@ describe("TasksPage", () => {
 
     render(<TasksPage />);
 
-    // Wait for initial load
     await waitFor(() => {
       expect(mockListTasks).toHaveBeenCalledTimes(1);
     });
 
-    // Fill and submit form
-    fireEvent.change(screen.getByLabelText("会议 Key"), {
-      target: { value: "conf/uist/uist2024" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "提交任务" }));
+    // Select a conference and submit
+    fireEvent.click(screen.getByText("CHI"));
+    fireEvent.click(screen.getByText("开始抓取"));
 
-    // Wait for task creation and list refresh
     await waitFor(() => {
       expect(mockCreateTask).toHaveBeenCalled();
     });

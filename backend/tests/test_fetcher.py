@@ -417,7 +417,7 @@ class TestDblpFetcherErrors:
 
         with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
             mock_get.return_value = error_response
-            with pytest.raises(DblpFetchError, match="HTTP error"):
+            with pytest.raises(DblpFetchError, match="server error|HTTP error"):
                 await fetcher.fetch_conference("conf/chi/chi2024")
 
     @pytest.mark.asyncio

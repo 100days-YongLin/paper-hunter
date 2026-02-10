@@ -113,6 +113,8 @@ export interface TaskProgress {
   completed: number;
   failed: number;
   total: number;
+  status: string; // "running" | "fetching" | "filtering" | "ranking" | "downloading" | "done" | "error" | "no_results"
+  message: string;
 }
 
 /**

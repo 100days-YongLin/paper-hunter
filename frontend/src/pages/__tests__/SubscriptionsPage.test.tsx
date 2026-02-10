@@ -539,21 +539,17 @@ describe("FailedPapersList", () => {
 // ---------------------------------------------------------------------------
 
 describe("SubscriptionsPage", () => {
-  it("renders all three sub-components", async () => {
+  it("renders subscription form and list", async () => {
     mockListSubscriptions.mockResolvedValue([]);
-    mockListPapers.mockResolvedValue([]);
 
     render(<SubscriptionsPage />);
 
-    expect(screen.getByText("订阅管理")).toBeInTheDocument();
     expect(screen.getByTestId("subscription-form")).toBeInTheDocument();
     expect(screen.getByText("订阅列表")).toBeInTheDocument();
-    expect(screen.getByText("失败论文")).toBeInTheDocument();
   });
 
   it("refreshes subscription list after form submission", async () => {
     mockListSubscriptions.mockResolvedValue([]);
-    mockListPapers.mockResolvedValue([]);
     mockCreateSubscription.mockResolvedValue(makeSubscription({ id: "new-sub" }));
 
     render(<SubscriptionsPage />);

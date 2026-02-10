@@ -169,6 +169,39 @@ export async function retryDownload(doi: string): Promise<RetryResponse> {
   );
 }
 
+/**
+ * Batch retry multiple failed paper downloads.
+ *
+ * POST /api/papers/batch-retry
+ */
+export async function batchRetryDownloads(
+  dois: string[],
+): Promise<{ queued: number; dois: string[] }> {
+  return request<{ queued: number; dois: string[] }>("/api/papers/batch-retry", {
+    method: "POST",
+    body: JSON.stringify({ dois }),
+  });
+}
+
+/**
+ * Analyze a downloaded paper — PDF to markdown + LLM relevance analysis.
+ *
+ * POST /api/papers/{doi}/analyze
+ */
+export async function analyzePaper(
+  doi: string,
+): Promise<{
+  doi: string;
+  title: string;
+  markdown_length: number;
+  research_topic: string;
+  analysis: string;
+}> {
+  return request(`/api/papers/${encodeURIComponent(doi)}/analyze`, {
+    method: "POST",
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Subscription endpoints
 // ---------------------------------------------------------------------------
@@ -208,4 +241,52 @@ export async function deleteSubscription(
     `/api/subscriptions/${encodeURIComponent(id)}`,
     { method: "DELETE" },
   );
+}
+
+// ---------------------------------------------------------------------------
+// Cloudflare verification endpoints
+// ---------------------------------------------------------------------------
+
+export interface CfStatus {
+  status: string;
+  message: string;
+  has_valid_session: boolean;
+  expires_at: number | null;
+}
+
+/** Get current Cloudflare session status. */
+export async function getCfStatus(): Promise<CfStatus> {
+  return request<CfStatus>("/api/cf/status");
+}
+
+/** Trigger Cloudflare verification (opens browser). */
+export async function triggerCfVerify(): Promise<CfStatus> {
+  return request<CfStatus>("/api/cf/verify", { method: "POST" });
+}
+
+// ---------------------------------------------------------------------------
+// Settings endpoints
+// ---------------------------------------------------------------------------
+
+export interface AppSettings {
+  deepseek_api_key_masked: string;
+  deepseek_api_key_set: boolean;
+  deepseek_api_url: string;
+  has_brain: boolean;
+}
+
+/** Get current application settings. */
+export async function getSettings(): Promise<AppSettings> {
+  return request<AppSettings>("/api/settings");
+}
+
+/** Update application settings. */
+export async function updateSettings(data: {
+  deepseek_api_key?: string;
+  deepseek_api_url?: string;
+}): Promise<{ ok: boolean; has_brain: boolean }> {
+  return request("/api/settings", {
+    method: "PUT",
+    body: JSON.stringify(data),
+  });
 }
